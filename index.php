@@ -8,17 +8,26 @@
  *   /            -> index.md        (or README.md)
  *   /about       -> about.md
  *   /docs/       -> docs/index.md   (or docs/README.md)
+ *   /LICENSE     -> LICENSE         (plain text: LICENSE, COPYING, NOTICE …)
+ *   /app/privacy -> redirects to /app/docs/privacy when only app/docs/privacy.md exists
  *   not found    -> 404.md          (if present)
  *
  * Needs PHP 7.4+ and the .htaccess next to this file (Apache + mod_rewrite).
  * License: MIT
  */
 
-const SITE_NAME = 'SimpleMd4PHP';           // appended to every page title
-const SITE_LANG = 'en';                     // <html lang="…">
-const CACHE_DIR = __DIR__ . '/.cache';      // rendered-HTML cache; '' disables it
-const MD_BREAKS = false;                    // GFM option: every newline becomes <br>
-const MD_ANCHORS = true;                    // headings get ids (#my-heading) and a "#" permalink
+defined('CONTENT_DIR')       || define('CONTENT_DIR', __DIR__);
+defined('HOME_FILE')         || define('HOME_FILE', '');
+defined('SITE_NAME')         || define('SITE_NAME', 'Markdown Project Hub');
+defined('SITE_LANG')         || define('SITE_LANG', 'en');
+defined('CACHE_DIR')         || define('CACHE_DIR', CONTENT_DIR . '/.cache');
+defined('SITE_BREADCRUMBS')  || define('SITE_BREADCRUMBS', true);
+defined('MD_BREAKS')         || define('MD_BREAKS', false);
+defined('MD_ANCHORS')        || define('MD_ANCHORS', true);
+defined('ZIP_PREVIEW_LIMIT') || define('ZIP_PREVIEW_LIMIT', 1048576);
+defined('ZIP_ENTRY_LIMIT')   || define('ZIP_ENTRY_LIMIT', 100000);
+// Plain-text files shown as pages: LICENSE, LICENCE, COPYING, UNLICENSE, NOTICE (+ "-MIT" and/or ".txt")
+defined('TEXT_PAGES')        || define('TEXT_PAGES', '~^(?:licen[sc]e|copying|unlicense|notice)(?:-[\w.+]+)?(?:\.txt)?$~i');
 
 /* ------------------------------------------------------------------------- */
 /*  Markdown parser                                                          */
@@ -38,6 +47,10 @@ final class Markdown
     private const FENCE = '/^( {0,3})(`{3,}(?=[^`]*$)|~{3,})[ \t]*(.*?)[ \t]*$/';
     private const DD    = '/^ {0,3}:[ \t]+/';
     private const SEP   = '/^ *\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$/';
+    private const ALPHA = '(?:\s*,\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)';
+    private const COLOR = '/^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})'                    // `#rgb`, `#rrggbb`
+        . '|rgba?\(\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*,\s*\d{1,3}%?' . self::ALPHA                  // `rgb(9, 105, 218)`
+        . '|hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%' . self::ALPHA . ')$/i';    // `hsl(212, 92%, 45%)`
 
     // All inline syntax in one left-to-right pass; matched spans become placeholders.
     private const INLINE = '/'
@@ -52,6 +65,7 @@ final class Markdown
         .   '(?:\s+(?<q>["\'])(?<title>.*?)\k<q>|\s+\((?<title2>[^)]*)\))?[ \t]*\)' //   "title")
         .   '|\s?\[(?<ref>[^\]]*)\])?'                                             //   | [ref]
         .   '(?:\{(?<attr>[#.][^}]*)\})?'                                           //   {#id .class}
+        . '|(?<![\w.+\-\/@:])(?<bmail>[\w.+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)+)(?![\w@\-]|\.[A-Za-z0-9])' // bare email (GFM)
         . '|(?<![\w\/"\'=@])(?<www>(?:https?:\/\/|www\.)(?:[^\s<()]|\([^\s<()]*\))+(?<![?!.,:;*_~\'"]))' // bare URL (GFM)
         . '/s';
 
@@ -187,7 +201,15 @@ final class Markdown
                     elseif (trim($L[$i]) !== '' && trim(end($q)) !== '' && !$this->startsBlock($L[$i])) $q[] = $L[$i];
                     else break;
                 }
-                $out[] = "<blockquote>\n" . $this->blocks($q) . "\n</blockquote>";
+                if ($q && preg_match('/^[ \t]*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*$/i', $q[0], $a)) {
+                    $type = strtolower($a[1]);                                         // > [!NOTE] alert (GFM)
+                    $body = $this->blocks(array_slice($q, 1));
+                    $out[] = '<div class="markdown-alert markdown-alert-' . $type . "\">\n"
+                        . '<p class="markdown-alert-title">' . ucfirst($type) . "</p>\n"
+                        . ($body === '' ? '' : "$body\n") . '</div>';
+                } else {
+                    $out[] = "<blockquote>\n" . $this->blocks($q) . "\n</blockquote>";
+                }
             } elseif (preg_match(self::LI, $l)) {                                       // - list / 1. list
                 $out[] = $this->listBlock($L, $i);
             } elseif (preg_match('/^ {0,3}<(?:(!--)|(\/?)(' . self::TAGS . ')(?=[\s\/>]|$))/i', $l, $m)) {
@@ -452,7 +474,7 @@ final class Markdown
         return preg_replace_callback('/\x1A(\d+)\x1A/', function ($m) { return $this->tok[(int)$m[1]]; }, $s);
     }
 
-    /** *em*, **strong**, ***both***, _em_, __strong__ (not inside words), ~~del~~ */
+    /** *em*, **strong**, ***both***, _em_, __strong__ (not inside words), ~del~ / ~~del~~ */
     private function emph(string $s): string
     {
         $out = '';
@@ -469,8 +491,11 @@ final class Markdown
                 continue;
             }
             $double = ($s[$i + 1] ?? '') === $c;
-            if ($c === '~') $re = '/\G~~(?=\S)(.+?)(?<=\S)~~/s';
-            elseif ($c === '*') $re = $double ? '/\G\*\*(?=\S)((?>[^*]|\*[^*]*\*)+?)(?<=\S)\*\*/s'
+            if ($c === '~') {                                                       // ~ or ~~, closed by the same count
+                $run = strspn($s, '~', $i);
+                $re = $run > 2 ? '/(?!)/' : ($double ? '/\G~~(?=[^\s~])(.+?)(?<=[^\s~])~~(?!~)/s'
+                                                     : '/\G~(?=[^\s~])(.+?)(?<=[^\s~])~(?!~)/s');
+            } elseif ($c === '*') $re = $double ? '/\G\*\*(?=\S)((?>[^*]|\*[^*]*\*)+?)(?<=\S)\*\*/s'
                                               : '/\G\*(?=\S)((?>[^*]|\*\*[^*]+?\*\*)+?)(?<=\S)\*(?!\*[^*])/s';
             else $re = $double ? '/\G__(?=\S)((?>[^_]|_[^_]*_)+?)(?<=\S)__(?![\p{L}\p{N}])/su'
                                : '/\G_(?=\S)((?>[^_]|__[^_]*__)+?)(?<=\S)_(?![\p{L}\p{N}_])/su';
@@ -478,6 +503,9 @@ final class Markdown
                 $tag = $c === '~' ? 'del' : ($double ? 'strong' : 'em');
                 $out .= "<$tag>" . $this->emph($m[1]) . "</$tag>";
                 $i += strlen($m[0]);
+            } elseif ($c === '~') {                                                  // unmatched run stays literal
+                $out .= str_repeat('~', $run);
+                $i += $run;
             } else {
                 $out .= $c;
                 $i++;
@@ -496,12 +524,17 @@ final class Markdown
     private function token(array $m): string
     {
         if (isset($m['esc'])) return $this->keep($m['esc'] === "\n" ? "<br />\n" : $this->esc($m['esc']));
-        if (isset($m['code'])) return $this->keep('<code>' . $this->esc(trim($m['code'])) . '</code>');
-        if ($this->inLink && (isset($m['auto']) || isset($m['www']) || (isset($m['txt']) && $m['img'] !== '!'))) {
+        if (isset($m['code'])) {
+            $c = trim($m['code']);
+            return $this->keep('<code>' . $this->esc($c) . (preg_match(self::COLOR, $c)                  // `#0969da` swatch (GFM)
+                ? '<span class="color-swatch" style="background-color:' . $this->attr($c) . '"></span>' : '') . '</code>');
+        }
+        if ($this->inLink && (isset($m['auto']) || isset($m['www']) || isset($m['bmail']) || (isset($m['txt']) && $m['img'] !== '!'))) {
             return $this->keep($this->esc($m[0]));                       // no links inside links
         }
         if (isset($m['auto'])) return $this->keep('<a href="' . $this->attr($m['auto']) . '">' . $this->esc($m['auto']) . '</a>');
         if (isset($m['mail'])) return $this->keep('<a href="mailto:' . $this->attr($m['mail']) . '">' . $this->esc($m['mail']) . '</a>');
+        if (isset($m['bmail'])) return $this->keep('<a href="mailto:' . $this->attr($m['bmail']) . '">' . $this->esc($m['bmail']) . '</a>');
         if (isset($m['html'])) return $this->keep($m['html']);
         if (isset($m['www'])) {
             $u = $m['www'];
@@ -568,20 +601,141 @@ final class Markdown
 }
 
 /* ------------------------------------------------------------------------- */
+/*  Breadcrumbs & template helpers                                           */
+/* ------------------------------------------------------------------------- */
+
+function get_md_heading(string $file): string
+{
+    if (!is_file($file)) return '';
+    $fp = @fopen($file, 'rb');
+    if (!$fp) return '';
+    $head = (string)fread($fp, 2048);
+    fclose($fp);
+    if (preg_match('/^#[ \t]+(.+)$/m', $head, $m)) {
+        $t = preg_replace('/\{[#.][^}]*\}$/', '', trim(strip_tags($m[1])));
+        $t = preg_replace('/[*_`~]/', '', $t);
+        return trim($t);
+    }
+    return '';
+}
+
+function build_breadcrumbs(string $file, string $base, string $pageTitle): string
+{
+    if (!defined('SITE_BREADCRUMBS') || !SITE_BREADCRUMBS) {
+        return '';
+    }
+
+    $root = rtrim(str_replace('\\', '/', CONTENT_DIR), '/');
+    $filePath = str_replace('\\', '/', $file);
+    if (strncmp($filePath, $root . '/', strlen($root) + 1) === 0) {
+        $rel = substr($filePath, strlen($root) + 1);
+    } else {
+        $rel = basename($filePath);
+    }
+
+    // Do not show breadcrumbs on the root index/README page
+    if (strcasecmp($rel, 'index.md') === 0 || strcasecmp($rel, 'README.md') === 0) {
+        return '';
+    }
+
+    $homeUrl = ($base === '' ? '/' : $base . '/');
+
+    if (strcasecmp($rel, '404.md') === 0) {
+        $curr = htmlspecialchars($pageTitle !== '' ? $pageTitle : '404 Not Found', ENT_QUOTES, 'UTF-8');
+        return '<nav class="breadcrumbs" aria-label="Breadcrumb">'
+            . '<a href="' . htmlspecialchars($homeUrl, ENT_QUOTES, 'UTF-8') . '">Home</a>'
+            . '<span class="sep" aria-hidden="true">/</span>'
+            . '<span class="current" aria-current="page">' . $curr . '</span>'
+            . "</nav>\n";
+    }
+
+    $parts = explode('/', $rel);
+    $filename = array_pop($parts);
+    $isFolderIndex = (strcasecmp($filename, 'index.md') === 0 || strcasecmp($filename, 'README.md') === 0);
+
+    if ($isFolderIndex) {
+        if (empty($parts)) return '';
+        $parentDirs = array_slice($parts, 0, -1);
+        $currentSlug = end($parts);
+    } else {
+        $parentDirs = $parts;
+        $currentSlug = preg_replace('~\.md$~i', '', $filename);
+    }
+
+    $items = [];
+    $items[] = '<a href="' . htmlspecialchars($homeUrl, ENT_QUOTES, 'UTF-8') . '">Home</a>';
+
+    $accum = '';
+    foreach ($parentDirs as $segment) {
+        $accum .= ($accum === '' ? '' : '/') . $segment;
+        $dirOnDisk = CONTENT_DIR . '/' . $accum;
+
+        $hasMain = is_file($dirOnDisk . '/index.md') || is_file($dirOnDisk . '/README.md') || is_file($dirOnDisk . '.md');
+
+        $segTitle = '';
+        if (is_file($dirOnDisk . '/index.md')) {
+            $segTitle = get_md_heading($dirOnDisk . '/index.md');
+        } elseif (is_file($dirOnDisk . '/README.md')) {
+            $segTitle = get_md_heading($dirOnDisk . '/README.md');
+        } elseif (is_file($dirOnDisk . '.md')) {
+            $segTitle = get_md_heading($dirOnDisk . '.md');
+        }
+        if ($segTitle === '') {
+            $segTitle = ucwords(str_replace(['-', '_'], ' ', $segment));
+        }
+
+        $url = $base . '/' . implode('/', array_map('rawurlencode', explode('/', $accum))) . '/';
+        $esc = htmlspecialchars($segTitle, ENT_QUOTES, 'UTF-8');
+
+        if ($hasMain) {
+            $items[] = '<a href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '">' . $esc . '</a>';
+        } else {
+            $items[] = '<span>' . $esc . '</span>';
+        }
+    }
+
+    $currTitle = $pageTitle !== '' ? $pageTitle : ucwords(str_replace(['-', '_'], ' ', $currentSlug));
+    $items[] = '<span class="current" aria-current="page">' . htmlspecialchars($currTitle, ENT_QUOTES, 'UTF-8') . '</span>';
+
+    $sep = '<span class="sep" aria-hidden="true">/</span>';
+    return '<nav class="breadcrumbs" aria-label="Breadcrumb">' . implode($sep, $items) . "</nav>\n";
+}
+
+/* ------------------------------------------------------------------------- */
 /*  Page template                                                            */
 /* ------------------------------------------------------------------------- */
 
-function render_page(string $file): string
+function render_page(string $file, ?string $base = null): string
 {
-    $md = new Markdown();
-    $md->breaks = MD_BREAKS;
-    $md->anchors = MD_ANCHORS;
-    $body = $md->parse((string)file_get_contents($file));
+    if ($base === null) {
+        $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '')), '/');
+        if ($base === '/' || $base === '.') $base = '';
+    }
 
-    $title = preg_match('~<h1[^>]*>(.*?)</h1>~s', $body, $m) ? trim(html_entity_decode(strip_tags($m[1]), ENT_QUOTES, 'UTF-8')) : '';
-    $title = htmlspecialchars($title === '' || $title === SITE_NAME ? SITE_NAME : $title . ' · ' . SITE_NAME, ENT_QUOTES, 'UTF-8');
+    $text = (string)file_get_contents($file);
+    if (strcasecmp(substr($file, -3), '.md') !== 0) {           // LICENSE & co: plain text, kept as written
+        if (strncmp($text, "\xEF\xBB\xBF", 3) === 0) $text = substr($text, 3);
+        $text = trim(str_replace(["\r\n", "\r"], "\n", $text), "\n");
+        $body = '<h1>' . htmlspecialchars(basename($file), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . "</h1>\n"
+            . '<pre class="plain">' . htmlspecialchars($text, ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8') . "</pre>\n";
+    } else {
+        $md = new Markdown();
+        $md->breaks = MD_BREAKS;
+        $md->anchors = MD_ANCHORS;
+        $body = $md->parse($text);
+    }
+
+    $rawTitle = preg_match('~<h1[^>]*>(.*?)</h1>~s', $body, $m) ? trim(html_entity_decode(strip_tags($m[1]), ENT_QUOTES, 'UTF-8')) : '';
+    $title = htmlspecialchars($rawTitle === '' || $rawTitle === SITE_NAME ? SITE_NAME : $rawTitle . ' · ' . SITE_NAME, ENT_QUOTES, 'UTF-8');
     $lang = SITE_LANG;
+    $breadcrumbs = build_breadcrumbs($file, $base, $rawTitle);
 
+    return render_document($title, $breadcrumbs . $body);
+}
+
+function render_document(string $title, string $body): string
+{
+    $lang = SITE_LANG;
     return <<<HTML
 <!DOCTYPE html>
 <html lang="$lang">
@@ -595,6 +749,14 @@ function render_page(string $file): string
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:48rem;margin:0 auto;padding:2rem 1rem 4rem;overflow-wrap:break-word}
+.breadcrumbs{font-size:.875em;margin:0 0 1.25em;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:.35em}
+.breadcrumbs a{color:var(--muted);text-decoration:none}
+.breadcrumbs a:hover{color:var(--link);text-decoration:underline}
+.breadcrumbs .sep{opacity:.5}
+.breadcrumbs .current{color:var(--fg)}
+.archive-tools{display:flex;flex-wrap:wrap;gap:1em;margin:0 0 1.25em;padding:.65em 0;border-bottom:1px solid var(--line)}
+.archive-tools a{font-size:.875em}
+.file-size{color:var(--muted);white-space:nowrap}
 a{color:var(--link)}
 h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.5em 0 .6em}
 h1,h2{padding-bottom:.3em;border-bottom:1px solid var(--line)}
@@ -607,6 +769,7 @@ code,pre{font:.875em/1.45 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono"
 code{padding:.15em .35em}
 pre{padding:1em;overflow:auto}
 pre code{padding:0;font-size:1em;background:none}
+pre.plain{white-space:pre-wrap;overflow-wrap:anywhere}
 blockquote{margin:0 0 1em;padding:0 1em;color:var(--muted);border-left:.25em solid var(--line)}
 table{display:block;max-width:100%;overflow:auto;border-collapse:collapse;margin:0 0 1em}
 th,td{padding:.4em .8em;border:1px solid var(--line)}
@@ -614,6 +777,14 @@ hr{height:0;margin:2em 0;border:0;border-top:1px solid var(--line)}
 dt{font-weight:600}
 dd{margin:0 0 .5em 1.5em}
 .footnotes{font-size:.875em;color:var(--muted)}
+.color-swatch{display:inline-block;width:.75em;height:.75em;margin-left:.4em;border:1px solid var(--line);border-radius:50%;vertical-align:-.05em}
+.markdown-alert{margin:0 0 1em;padding:.5em 1em;border-left:.25em solid var(--alert)}
+.markdown-alert>:last-child{margin-bottom:0}
+.markdown-alert-title{margin:0 0 .25em;font-weight:600;color:var(--alert)}
+.markdown-alert-note{--alert:#0969da}.markdown-alert-tip{--alert:#1a7f37}.markdown-alert-important{--alert:#8250df}
+.markdown-alert-warning{--alert:#9a6700}.markdown-alert-caution{--alert:#d1242f}
+@media (prefers-color-scheme:dark){.markdown-alert-note{--alert:#4493f8}.markdown-alert-tip{--alert:#3fb950}
+.markdown-alert-important{--alert:#ab7df8}.markdown-alert-warning{--alert:#d29922}.markdown-alert-caution{--alert:#f85149}}
 </style>
 </head>
 <body>
@@ -626,6 +797,228 @@ HTML;
 }
 
 /* ------------------------------------------------------------------------- */
+/*  ZIP-backed project pages: /project/ reads project.zip without extraction   */
+/* ------------------------------------------------------------------------- */
+
+function zip_escape(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function zip_url(string $base, string $project, string $entry = ''): string
+{
+    return $base . '/' . rawurlencode($project) . '/'
+        . implode('/', array_map('rawurlencode', explode('/', $entry)));
+}
+
+function zip_error(int $status, string $message): void
+{
+    http_response_code($status);
+    header('Content-Type: text/html; charset=utf-8');
+    $customError = CONTENT_DIR . '/' . $status . '.md';
+    if (!is_file($customError) && is_file(__DIR__ . '/' . $status . '.md')) {
+        $customError = __DIR__ . '/' . $status . '.md';
+    }
+    if (is_file($customError)) {
+        $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/index.php')), '/');
+        echo render_page($customError, $base);
+    } else {
+        echo render_document(zip_escape($message), '<h1>' . zip_escape($message) . '</h1>');
+    }
+}
+
+function build_zip_breadcrumbs(string $base, string $project, string $entry, bool $isDir, ?string $pageTitle = null, bool $isFilesListing = false): string
+{
+    if (!defined('SITE_BREADCRUMBS') || !SITE_BREADCRUMBS) {
+        return '';
+    }
+
+    $homeUrl = ($base === '' ? '/' : $base . '/');
+    $items = [];
+    $items[] = '<a href="' . htmlspecialchars($homeUrl, ENT_QUOTES, 'UTF-8') . '">Home</a>';
+
+    $isRootProject = ($entry === '' || strcasecmp($entry, 'README.md') === 0 || strcasecmp($entry, 'index.md') === 0) && !$isFilesListing;
+
+    if ($isRootProject) {
+        $items[] = '<span class="current" aria-current="page">' . htmlspecialchars($project, ENT_QUOTES, 'UTF-8') . '</span>';
+    } else {
+        $items[] = '<a href="' . htmlspecialchars(zip_url($base, $project), ENT_QUOTES, 'UTF-8') . '">' . htmlspecialchars($project, ENT_QUOTES, 'UTF-8') . '</a>';
+
+        $clean = trim($entry, '/');
+        $parts = $clean === '' ? [] : explode('/', $clean);
+        $filename = !empty($parts) ? array_pop($parts) : '';
+        $isIndexFile = (strcasecmp($filename, 'index.md') === 0 || strcasecmp($filename, 'README.md') === 0);
+
+        $accum = '';
+        foreach ($parts as $seg) {
+            $accum .= ($accum === '' ? '' : '/') . $seg;
+            $items[] = '<a href="' . htmlspecialchars(zip_url($base, $project, $accum . '/'), ENT_QUOTES, 'UTF-8') . '?files=1">' . htmlspecialchars($seg, ENT_QUOTES, 'UTF-8') . '</a>';
+        }
+
+        if ($isFilesListing) {
+            if ($filename !== '') {
+                $items[] = '<span class="current" aria-current="page">' . htmlspecialchars($filename, ENT_QUOTES, 'UTF-8') . '</span>';
+            } else {
+                $items[] = '<span class="current" aria-current="page">Files</span>';
+            }
+        } elseif ($filename !== '') {
+            if ($isIndexFile) {
+                if (!empty($parts)) {
+                    array_pop($items);
+                    $items[] = '<span class="current" aria-current="page">' . htmlspecialchars(end($parts), ENT_QUOTES, 'UTF-8') . '</span>';
+                }
+            } else {
+                $label = ($pageTitle !== null && $pageTitle !== '') ? $pageTitle : $filename;
+                $items[] = '<span class="current" aria-current="page">' . htmlspecialchars($label, ENT_QUOTES, 'UTF-8') . '</span>';
+            }
+        }
+    }
+
+    $sep = '<span class="sep" aria-hidden="true">/</span>';
+    return '<nav class="breadcrumbs" aria-label="Breadcrumb">' . implode($sep, $items) . "</nav>\n";
+}
+
+/** Return false only when this URL does not belong to an on-disk project ZIP. */
+function serve_project_zip(string $path, string $base): bool
+{
+    $parts = explode('/', ltrim($path, '/'), 2);
+    $project = $parts[0];
+    if ($project === '' || preg_match('~^\.|[\\\\\x00-\x1f\x7f]~', $project)) return false;
+    $archive = CONTENT_DIR . '/' . $project . '.zip';
+    if (!is_file($archive)) return false;
+    // A symlink must not expose an archive from outside the published directory.
+    if (realpath(dirname(realpath($archive) ?: $archive)) !== realpath(CONTENT_DIR)) return false;
+    if (!class_exists('ZipArchive')) {
+        zip_error(503, 'ZIP browsing requires the PHP zip extension');
+        return true;
+    }
+    $entry = $parts[1] ?? '';
+    if (preg_match('~(^|/)\.{1,2}(/|$)|[\\\\\x00-\x1f\x7f]~', $entry)) {
+        zip_error(400, 'Invalid archive path');
+        return true;
+    }
+    $zip = new ZipArchive();
+    if ($zip->open($archive, ZipArchive::RDONLY) !== true) {
+        zip_error(503, 'Archive is unavailable');
+        return true;
+    }
+    try {
+        if ($zip->numFiles > ZIP_ENTRY_LIMIT) {
+            zip_error(413, 'Archive contains too many entries to browse');
+            return true;
+        }
+        $files = [];
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $stat = $zip->statIndex($i);
+            if ($stat === false) continue;
+            $name = $stat['name'];
+            if ($name === '' || $name[0] === '/' || preg_match('~(^|/)\.{1,2}(/|$)|[\\\\\x00-\x1f\x7f]~', $name)) continue;
+            $files[$name] = $stat;
+        }
+        $prefix = rtrim($entry, '/');
+        $isDir = $entry === '' || substr($entry, -1) === '/';
+        $file = $files[$entry] ?? null;
+        // Match the same extensionless Markdown URLs as ordinary site pages.
+        if (!$isDir && $file === null && isset($files[$entry . '.md'])) {
+            $entry .= '.md';
+            $file = $files[$entry];
+        }
+        $children = [];
+        $dirPrefix = $prefix === '' ? '' : $prefix . '/';
+        foreach ($files as $name => $stat) {
+            if (strncmp($name, $dirPrefix, strlen($dirPrefix)) !== 0) continue;
+            $relative = substr($name, strlen($dirPrefix));
+            if ($relative === '') continue;
+            $first = explode('/', $relative, 2)[0];
+            $directory = strpos($relative, '/') !== false;
+            $key = $first . ($directory ? '/' : '');
+            $children[$key] = ['directory' => $directory, 'size' => $directory ? null : $stat['size']];
+        }
+        if (!$isDir && $file === null && $children) {
+            header('Location: ' . zip_url($base, $project, $prefix . '/'), true, 301);
+            return true;
+        }
+        if (($isDir && !$children) || (!$isDir && $file === null)) {
+            zip_error(404, 'File not found in archive');
+            return true;
+        }
+        if ($isDir && !isset($_GET['files'])) {
+            foreach (['index.md', 'README.md'] as $index) {
+                if (isset($files[$dirPrefix . $index])) {
+                    $entry = $dirPrefix . $index;
+                    $file = $files[$entry];
+                    break;
+                }
+            }
+        }
+        $title = $project . ($prefix === '' ? '' : ' / ' . $prefix);
+        $isFilesListing = ($file === null);
+        $breadcrumbs = build_zip_breadcrumbs($base, $project, $entry, $isDir, null, $isFilesListing);
+        $tools = '<nav class="archive-tools" aria-label="Project actions">'
+            . '<a href="' . zip_escape(zip_url($base, $project, $isDir ? $dirPrefix : (dirname($entry) === '.' ? '' : dirname($entry) . '/'))) . '?files=1">Browse files</a>'
+            . '<a href="' . zip_escape($base . '/' . rawurlencode($project) . '.zip') . '" download>Download ZIP</a>'
+            . (is_file(CONTENT_DIR . '/' . $project . '.bundle')
+                ? '<a href="' . zip_escape($base . '/' . rawurlencode($project) . '.bundle') . '" download>Download Git Bundle</a>'
+                : '')
+            . '</nav>';
+        header('X-Content-Type-Options: nosniff');
+        header('Cache-Control: no-cache');
+        if ($file === null) {
+            // Sort folders first, then names naturally within each group.
+            uksort($children, static function ($a, $b) use ($children) {
+                return ($children[$b]['directory'] <=> $children[$a]['directory']) ?: strnatcasecmp($a, $b);
+            });
+            $body = $breadcrumbs . $tools . '<h1>' . zip_escape($title) . '</h1><table><thead><tr><th scope="col">Name</th><th scope="col">Bytes</th></tr></thead><tbody>';
+            if ($prefix !== '') {
+                $parent = dirname($prefix);
+                $body .= '<tr><td colspan="2"><a href="' . zip_escape(zip_url($base, $project, $parent === '.' ? '' : $parent . '/')) . '?files=1">Parent folder</a></td></tr>';
+            }
+            foreach ($children as $name => $child) {
+                $body .= '<tr><td><a href="' . zip_escape(zip_url($base, $project, $dirPrefix . $name)) . '">' . zip_escape($name)
+                    . '</a></td><td class="file-size">' . ($child['size'] === null ? '—' : number_format($child['size'])) . '</td></tr>';
+            }
+            $body .= '</tbody></table>';
+        } else {
+            $extension = strtolower(pathinfo($entry, PATHINFO_EXTENSION));
+            $images = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'gif' => 'image/gif', 'webp' => 'image/webp', 'ico' => 'image/x-icon', 'avif' => 'image/avif'];
+            if (isset($images[$extension]) || isset($_GET['download'])) {
+                header('Content-Type: ' . (isset($_GET['download']) ? 'application/octet-stream' : $images[$extension]));
+                header('Content-Length: ' . $file['size']);
+                if (isset($_GET['download'])) header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode(basename($entry)));
+                $stream = $zip->getStream($entry);
+                if ($stream === false) { zip_error(503, 'Unable to read archived file'); return true; }
+                fpassthru($stream);
+                fclose($stream);
+                return true;
+            }
+            $body = $breadcrumbs . $tools;
+            $download = zip_escape(zip_url($base, $project, $entry) . '?download=1');
+            if ($file['size'] > ZIP_PREVIEW_LIMIT) {
+                $body .= '<h1>' . zip_escape(basename($entry)) . '</h1><p>This file is too large to preview. <a href="' . $download . '">Download file</a>.</p>';
+            } else {
+                $source = $zip->getFromName($entry, ZIP_PREVIEW_LIMIT + 1);
+                if ($source === false) { zip_error(503, 'Unable to read archived file'); return true; }
+                if (strpos($source, "\0") !== false || !preg_match('//u', $source)) {
+                    $body .= '<h1>' . zip_escape(basename($entry)) . '</h1><p>Binary file. <a href="' . $download . '">Download file</a>.</p>';
+                } elseif ($extension === 'md') {
+                    $md = new Markdown();
+                    $md->breaks = MD_BREAKS;
+                    $md->anchors = MD_ANCHORS;
+                    $body .= $md->parse($source);
+                } else {
+                    $body .= '<h1>' . zip_escape(basename($entry)) . '</h1><p><a href="' . $download . '">Download file</a></p><pre><code>' . zip_escape($source) . '</code></pre>';
+                }
+            }
+        }
+        header('Content-Type: text/html; charset=utf-8');
+        echo render_document(zip_escape($title . ' · ' . SITE_NAME), $body);
+        return true;
+    } finally {
+        $zip->close();
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /*  Router: URL -> .md file -> cached HTML                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -635,15 +1028,23 @@ if ($base !== '' && ($path === $base || strncmp($path, $base . '/', strlen($base
 $slash = substr($path, -1) === '/';
 $path = trim($path, '/');
 
+if (serve_project_zip($path . ($slash && $path !== '' ? '/' : ''), $base)) exit;
+
 $file = null;
 $isDir = false;
 if (!preg_match('~(^|/)\.|\\\\|\0~', $path)) {                  // no dotfiles, "..", backslashes, NULs
     $p = preg_replace('~\.md$~i', '', $path);
-    $dir = $p === '' ? __DIR__ : __DIR__ . '/' . $p;
-    $try = $p === '' ? [] : [$dir . '.md' => false];
-    $try += [$dir . '/index.md' => true, $dir . '/README.md' => true];
-    foreach ($try as $f => $d) {
-        if (is_file($f)) { $file = $f; $isDir = $d; break; }
+    if ($p === '' && defined('HOME_FILE') && HOME_FILE !== '' && is_file(HOME_FILE)) {
+        $file = HOME_FILE;
+        $isDir = false;
+    } else {
+        $dir = $p === '' ? CONTENT_DIR : CONTENT_DIR . '/' . $p;
+        $try = $p === '' ? [] : [$dir . '.md' => false];
+        if ($p !== '' && preg_match(TEXT_PAGES, basename($path))) $try[$dir] = false;   // LICENSE.md wins over LICENSE
+        $try += [$dir . '/index.md' => true, $dir . '/README.md' => true];
+        foreach ($try as $f => $d) {
+            if (is_file($f)) { $file = $f; $isDir = $d; break; }
+        }
     }
     if ($file !== null && $p !== '' && $isDir !== $slash) {     // canonical URL: /docs/ and /about
         $q = $_SERVER['QUERY_STRING'] ?? '';
@@ -651,12 +1052,31 @@ if (!preg_match('~(^|/)\.|\\\\|\0~', $path)) {                  // no dotfiles, 
         header('Location: ' . $url . ($q === '' ? '' : "?$q"), true, 301);
         exit;
     }
+    if ($file === null) {                                       // not in this folder: look in its docs/ folder
+        $up = strpos($p, '/') === false ? '' : dirname($p) . '/';
+        $alt = [];
+        if ($p !== '') {
+            $alt[$up . 'docs/' . basename($p) . '.md'] = $up . 'docs/' . basename($p);
+            if (preg_match(TEXT_PAGES, basename($p))) $alt[$up . 'docs/' . basename($p)] = $up . 'docs/' . basename($p);
+        }
+        $in = $p === '' ? '' : $p . '/';
+        $alt += [$in . 'docs/index.md' => $in . 'docs/', $in . 'docs/README.md' => $in . 'docs/'];
+        foreach ($alt as $f => $to) {
+            if (!is_file(CONTENT_DIR . '/' . $f)) continue;
+            $q = $_SERVER['QUERY_STRING'] ?? '';                // redirect, so relative links and images keep working
+            header('Location: ' . $base . '/' . implode('/', array_map('rawurlencode', explode('/', $to))) . ($q === '' ? '' : "?$q"), true, 302);
+            exit;
+        }
+    }
 }
 
 header('Content-Type: text/html; charset=utf-8');
 if ($file === null) {
     http_response_code(404);
-    $file = __DIR__ . '/404.md';
+    $file = CONTENT_DIR . '/404.md';
+    if (!is_file($file) && is_file(__DIR__ . '/404.md')) {
+        $file = __DIR__ . '/404.md';
+    }
     if (!is_file($file)) exit('<!DOCTYPE html><title>404 Not Found</title><h1>404 Not Found</h1>');
 } else {                                                        // let browsers revalidate cheaply
     $mtime = max(filemtime($file), filemtime(__FILE__));
@@ -676,7 +1096,7 @@ if ($cache !== '' && is_file($cache) && filemtime($cache) > max(filemtime($file)
     readfile($cache);
     exit;
 }
-$html = render_page($file);
+$html = render_page($file, $base);
 if ($cache !== '' && (is_dir(CACHE_DIR) || @mkdir(CACHE_DIR, 0775, true))) {
     $tmp = $cache . '.' . getmypid();
     if (@file_put_contents($tmp, $html) !== false) @rename($tmp, $cache);
