@@ -3,3 +3,4 @@
 .agents/
 .agentsroom/
 .claude/
+__pycache__/
